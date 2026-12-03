@@ -1,0 +1,217 @@
+name: Sync upstream release
+
+# Esteira que traz a release do original (evolution-foundation/evolution-go) para o nosso fork. Pedido do dono em
+# 2026-12-03: "atualizar automático" até o PR; o merge (= publicação em produção) é a GMUD autorizada no Control Plane.
+#
+# - Disparo: o Control Plane (Projetos acompanhados) quando acha release nova, toda segunda às 09:30 UTC, ou à mão.
+# - Release já contida no main: nada a fazer.
+# - PR aberto do branch auto/sync-upstream que já contém a release (ex.: conflito resolvido à mão): só valida e
+#   publica o status `esteira` no head dele — não refaz o merge.
+# - Senão: merge --no-ff da tag num branch novo a partir do main, build/vet/test/docker build, push e PR.
+# - Conflito: falha com a lista de arquivos no resumo e abre (ou reaproveita) uma issue; resolver à mão no branch
+#   auto/sync-upstream e disparar de novo.
+#
+# O status de commit `esteira` (criado por github-actions[bot]) é o sinal que o Control Plane exige para liberar a
+# GMUD: PR aberto pelo GITHUB_TOKEN não dispara o Validate deste repositório.
+
+on:
+  schedule:
+    - cron: "30 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release do original (vazio = a última release)."
+        type: string
+        default: ""
+      reason:
+        description: "Motivo (vai para o PR)."
+        type: string
+        default: ""
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  statuses: write
+
+env:
+  UPSTREAM: evolution-foundation/evolution-go
+  BRANCH: auto/sync-upstream
+  STATUS_CONTEXT: esteira
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target release
+        id: target
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^[0-9A-Za-z.+_-]{1,40}$'; then
+            echo "Tag inválida: $tag" >&2
+            exit 1
+          fi
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --quiet --no-tags upstream "refs/tags/$tag:refs/tags/upstream-$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=upstream-$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Decide what to do
+        id: plan
+        env:
+          REF: ${{ steps.target.outputs.ref }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          if git merge-base --is-ancestor "$REF" origin/main; then
+            echo "action=none" >> "$GITHUB_OUTPUT"
+            echo "A release $TAG do original já está no main. Nada a fazer." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pr=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ] && git fetch --quiet origin "$BRANCH" && git merge-base --is-ancestor "$REF" "origin/$BRANCH"; then
+            echo "action=validate" >> "$GITHUB_OUTPUT"
+            echo "pr=$pr" >> "$GITHUB_OUTPUT"
+            git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+            echo "PR #$pr já contém a release $TAG: só validar e publicar o status." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "action=merge" >> "$GITHUB_OUTPUT"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+      - name: Merge the release
+        if: steps.plan.outputs.action == 'merge'
+        id: merge
+        env:
+          REF: ${{ steps.target.outputs.ref }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --quiet -B "$BRANCH" origin/main
+          if git merge --no-ff --no-edit -m "sync: traz a release $TAG do original ($UPSTREAM)" "$REF"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only --diff-filter=U)
+          git merge --abort
+          echo "conflict=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Conflito ao trazer a release $TAG"
+            echo
+            echo "$files" | sed 's/^/- `/; s/$/`/'
+            echo
+            echo "Resolver à mão: \`git checkout -B $BRANCH origin/main && git merge $TAG\` (com o remoto do original),"
+            echo "resolver, push no \`$BRANCH\`, abrir o PR e disparar este workflow de novo para validar."
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "A esteira \`sync-upstream.yml\` não conseguiu trazer a release **$TAG** de \`$UPSTREAM\`: conflito em"
+            echo
+            echo "$files" | sed 's/^/- `/; s/$/`/'
+            echo
+            echo "Execução: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "Resolver à mão no branch \`$BRANCH\`, abrir o PR e disparar a esteira de novo (ela só valida e publica o status)."
+          } > issue.md
+          title="[sync] conflito ao trazer a release $TAG do original"
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ -z "$existing" ]; then
+            gh issue create --title "$title" --body-file issue.md --label upstream || gh issue create --title "$title" --body-file issue.md
+          else
+            gh issue comment "$existing" --body-file issue.md
+          fi
+          exit 1
+
+      - name: Set up Go
+        if: steps.plan.outputs.action != 'none'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Native dependencies for cgo (webp, jpeg)
+        if: steps.plan.outputs.action != 'none'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebp-dev libjpeg-dev
+
+      - name: Mark checks as running
+        if: steps.plan.outputs.action != 'none'
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$(git rev-parse HEAD)" -f state=pending -f context="$STATUS_CONTEXT" \
+            -f description="build, vet, test e docker build rodando" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null || true
+
+      - name: Build, vet and test
+        if: steps.plan.outputs.action != 'none'
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go build ./...
+          go vet ./pkg/... ./cmd/...
+          go test ./...
+
+      - name: Docker build (same path as the publish workflow)
+        if: steps.plan.outputs.action != 'none'
+        run: docker build --build-arg "VERSION=$(cat VERSION)" -t argo-evolution-go:sync-check .
+
+      - name: Push branch and open or update the pull request
+        if: steps.plan.outputs.action == 'merge'
+        id: pr
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          REASON: ${{ inputs.reason }}
+          EXISTING: ${{ steps.plan.outputs.pr }}
+        run: |
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          {
+            echo "Traz a release **$TAG** de \`$UPSTREAM\` para o nosso fork (merge --no-ff da tag, sem conflito)."
+            echo
+            echo "Notas do original: $GITHUB_SERVER_URL/$UPSTREAM/releases/tag/$TAG"
+            echo
+            if [ -n "$REASON" ]; then echo "Motivo do disparo: $REASON"; else echo "Disparo agendado ou manual."; fi
+            echo
+            echo "**Checks nesta execução** (PR aberto pelo bot não dispara o Validate): go build, go vet, go test e docker build —"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Status \`$STATUS_CONTEXT\` no head."
+            echo
+            echo "**Merge = publicação em produção** (\`publish_docker_image.yml\` em \`pull_request: closed\`). Faça pela GMUD do"
+            echo "Control Plane (Projetos acompanhados), que confere os checks e mergeia como merge commit — squash faria a"
+            echo "próxima sincronização dar conflito de novo."
+          } > pr.md
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "sync: release $TAG do original" --body-file pr.md
+            echo "number=$EXISTING" >> "$GITHUB_OUTPUT"
+          else
+            url=$(gh pr create --base main --head "$BRANCH" --title "sync: release $TAG do original" --body-file pr.md)
+            echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish the esteira status on the PR head
+        if: always() && steps.plan.outputs.action != 'none' && steps.merge.outputs.conflict != 'true'
+        env:
+          OUTCOME: ${{ job.status }}
+        run: |
+          state=success
+          description="go build, vet, test e docker build verdes"
+          if [ "$OUTCOME" != "success" ]; then
+            state=failure
+            description="a esteira falhou: veja a execução"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$(git rev-parse HEAD)" -f state="$state" -f context="$STATUS_CONTEXT" \
+            -f description="$description" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          echo "Status \`$STATUS_CONTEXT\` = $state em $(git rev-parse --short HEAD)." >> "$GITHUB_STEP_SUMMARY"
